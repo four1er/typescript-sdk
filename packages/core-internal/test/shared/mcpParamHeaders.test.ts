@@ -78,6 +78,17 @@ describe('encodeMcpParamValue / decodeMcpParamValue — spec encoding-examples t
     test('decode rejects non-alphabet characters inside the sentinel', () => {
         expect(decodeMcpParamValue('=?base64?SGV%%G8=?=')).toBeUndefined();
     });
+
+    test("overlapping 10-char '=?base64?=' is plain ASCII (not confused with 11-char empty sentinel '=?base64??=')", () => {
+        expect(decodeMcpParamValue('=?base64?=')).toBe('=?base64?=');
+        expect(decodeMcpParamValue('=?base64??=')).toBe('');
+        expect(encodeMcpParamValue('=?base64?=')).toBe('=?base64?=');
+        expect(decodeMcpParamValue(encodeMcpParamValue('=?base64?='))).toBe('=?base64?=');
+        expect(encodeMcpParamValue('')).toBe('=?base64??=');
+        expect(decodeMcpParamValue(encodeMcpParamValue(''))).toBe('');
+        expect(encodeMcpParamValue('=?base64??=')).toBe('=?base64?PT9iYXNlNjQ/Pz0=?=');
+        expect(decodeMcpParamValue(encodeMcpParamValue('=?base64??='))).toBe('=?base64??=');
+    });
 });
 
 describe('mcpParamPrimitiveToString — type-conversion rules', () => {
@@ -244,6 +255,32 @@ describe('buildMcpParamHeaders', () => {
     test('a non-primitive value is silently omitted (params validation owns that fault)', () => {
         expect(buildMcpParamHeaders([{ path: ['region'], headerName: 'Region', type: 'string' }], { region: { x: 1 } })).toEqual({});
     });
+
+    test('Object.prototype property names are omitted when absent, but emitted when own properties', () => {
+        const protoDecls = [
+            { path: ['toString'], headerName: 'ToString', type: 'string' },
+            { path: ['constructor'], headerName: 'Constructor', type: 'string' },
+            { path: ['valueOf'], headerName: 'ValueOf', type: 'string' }
+        ] as const;
+        expect(buildMcpParamHeaders(protoDecls, {})).toEqual({});
+        expect(buildMcpParamHeaders(protoDecls, { toString: 'custom-value' })).toEqual({
+            'Mcp-Param-ToString': 'custom-value'
+        });
+    });
+
+    test('nested arrays are not traversed (array length and index paths are treated as absent)', () => {
+        const nestedDecls = [
+            { path: ['nested', 'length'], headerName: 'Length', type: 'integer' },
+            { path: ['nested', '0'], headerName: 'First', type: 'string' }
+        ] as const;
+        expect(buildMcpParamHeaders(nestedDecls, { nested: ['a', 'b'] })).toEqual({});
+    });
+
+    test('null-prototype arguments objects resolve own properties', () => {
+        const args = Object.create(null) as Record<string, unknown>;
+        args.region = 'us-west1';
+        expect(buildMcpParamHeaders(DECLS, args)).toEqual({ 'Mcp-Param-Region': 'us-west1' });
+    });
 });
 
 /* ------------------------------------------------------------------------ *
@@ -373,6 +410,66 @@ describe('validateMcpParamHeaders — server-behavior table', () => {
         // Different values still reject as a mismatch.
         const r = validateMcpParamHeaders(intDecl, { n: 'abc' }, new Headers({ [`${MCP_PARAM_HEADER_PREFIX}N`]: 'xyz' }));
         expect(r).toMatchObject({ kind: 'reject', cell: 'param-header-mismatch' });
+    });
+
+    test("header '=?base64?=' against empty-string body rejects as mismatch (not decoded to '')", () => {
+        const r = validateMcpParamHeaders(DECLS, { region: '' }, new Headers({ [`${MCP_PARAM_HEADER_PREFIX}Region`]: '=?base64?=' }));
+        expect(r).toMatchObject({
+            kind: 'reject',
+            httpStatus: 400,
+            code: HEADER_MISMATCH_ERROR_CODE,
+            cell: 'param-header-mismatch'
+        });
+        expect(
+            validateMcpParamHeaders(DECLS, { region: '=?base64?=' }, new Headers({ [`${MCP_PARAM_HEADER_PREFIX}Region`]: '=?base64?=' }))
+        ).toBeUndefined();
+        expect(
+            validateMcpParamHeaders(DECLS, { region: '' }, new Headers({ [`${MCP_PARAM_HEADER_PREFIX}Region`]: '=?base64??=' }))
+        ).toBeUndefined();
+    });
+
+    test('absent toString / constructor / valueOf fields ignore extra headers; own property still validates', () => {
+        const protoDecls = [
+            { path: ['toString'], headerName: 'ToString', type: 'string' },
+            { path: ['constructor'], headerName: 'Constructor', type: 'string' },
+            { path: ['valueOf'], headerName: 'ValueOf', type: 'string' }
+        ] as const;
+        const extraHeaders = new Headers({
+            [`${MCP_PARAM_HEADER_PREFIX}ToString`]: 'stray',
+            [`${MCP_PARAM_HEADER_PREFIX}Constructor`]: 'stray',
+            [`${MCP_PARAM_HEADER_PREFIX}ValueOf`]: 'stray'
+        });
+        expect(validateMcpParamHeaders(protoDecls, {}, extraHeaders)).toBeUndefined();
+        expect(validateMcpParamHeaders(protoDecls, {}, new Headers())).toBeUndefined();
+
+        expect(
+            validateMcpParamHeaders(protoDecls, { toString: 'own' }, new Headers({ [`${MCP_PARAM_HEADER_PREFIX}ToString`]: 'own' }))
+        ).toBeUndefined();
+        const r = validateMcpParamHeaders(
+            protoDecls,
+            { toString: 'own' },
+            new Headers({ [`${MCP_PARAM_HEADER_PREFIX}ToString`]: 'other' })
+        );
+        expect(r).toMatchObject({ kind: 'reject', code: HEADER_MISMATCH_ERROR_CODE, cell: 'param-header-mismatch' });
+    });
+
+    test('nested array is not traversed: length path is treated as absent and extra header is ignored', () => {
+        const nestedDecls = [{ path: ['nested', 'length'], headerName: 'Length', type: 'integer' }] as const;
+        expect(validateMcpParamHeaders(nestedDecls, { nested: ['a', 'b'] }, new Headers())).toBeUndefined();
+        expect(
+            validateMcpParamHeaders(nestedDecls, { nested: ['a', 'b'] }, new Headers({ [`${MCP_PARAM_HEADER_PREFIX}Length`]: '99' }))
+        ).toBeUndefined();
+    });
+
+    test('null-prototype arguments objects resolve own properties', () => {
+        const args = Object.create(null) as Record<string, unknown>;
+        args.region = 'us-west1';
+        expect(validateMcpParamHeaders(DECLS, args, new Headers({ [`${MCP_PARAM_HEADER_PREFIX}Region`]: 'us-west1' }))).toBeUndefined();
+        expect(validateMcpParamHeaders(DECLS, args, new Headers())).toMatchObject({
+            kind: 'reject',
+            code: HEADER_MISMATCH_ERROR_CODE,
+            cell: 'param-header-missing'
+        });
     });
 });
 

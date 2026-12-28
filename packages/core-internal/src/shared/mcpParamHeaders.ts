@@ -193,6 +193,7 @@ function pathName(path: readonly string[]): string {
 
 const BASE64_SENTINEL_PREFIX = '=?base64?';
 const BASE64_SENTINEL_SUFFIX = '?=';
+const BASE64_SENTINEL_MIN_LENGTH = BASE64_SENTINEL_PREFIX.length + BASE64_SENTINEL_SUFFIX.length;
 // RFC 4648 §4, padding required (the spec's encoding-examples table and the
 // conformance referee's invalid-padding cell both require canonical padding).
 const BASE64_CANONICAL = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -220,6 +221,17 @@ export function mcpParamPrimitiveToString(value: unknown): string | undefined {
 }
 
 /**
+ * `true` when `s` carries a complete `=?base64?…?=` wrapper with non-overlapping
+ * prefix and suffix. Without the length guard, the 10-char plain string
+ * `'=?base64?='` matches both `startsWith('=?base64?')` and `endsWith('?=')` on
+ * the shared `'?'` (whereas the empty-payload sentinel is the 11-char
+ * `'=?base64??='`).
+ */
+function hasBase64Sentinel(s: string): boolean {
+    return s.length >= BASE64_SENTINEL_MIN_LENGTH && s.startsWith(BASE64_SENTINEL_PREFIX) && s.endsWith(BASE64_SENTINEL_SUFFIX);
+}
+
+/**
  * `true` when `s` cannot be safely represented as a plain ASCII HTTP field
  * value per RFC 9110 §5.5: it contains a byte outside `0x20–0x7E` / `0x09`, it
  * has leading or trailing whitespace (which field parsing strips), or it
@@ -228,7 +240,7 @@ export function mcpParamPrimitiveToString(value: unknown): string | undefined {
  */
 function needsBase64(s: string): boolean {
     if (s.length === 0) return true;
-    if (s.startsWith(BASE64_SENTINEL_PREFIX) && s.endsWith(BASE64_SENTINEL_SUFFIX)) return true;
+    if (hasBase64Sentinel(s)) return true;
     if (s !== s.trim()) return true;
     for (let i = 0; i < s.length; i++) {
         const c = s.codePointAt(i)!;
@@ -272,7 +284,7 @@ export function encodeMcpParamValue(value: string): string {
  * such values.
  */
 export function decodeMcpParamValue(value: string): string | undefined {
-    if (!(value.startsWith(BASE64_SENTINEL_PREFIX) && value.endsWith(BASE64_SENTINEL_SUFFIX))) {
+    if (!hasBase64Sentinel(value)) {
         return value;
     }
     const b64 = value.slice(BASE64_SENTINEL_PREFIX.length, value.length - BASE64_SENTINEL_SUFFIX.length);
@@ -288,10 +300,18 @@ export function decodeMcpParamValue(value: string): string | undefined {
  * Client-side header construction (the 5-step MUST algorithm, steps 3–5)
  * ------------------------------------------------------------------------ */
 
+/**
+ * Resolve a declaration's property path through `root`, traversing only
+ * non-array objects and own properties so inherited `Object.prototype` members
+ * (`toString`, `constructor`, `valueOf`, …) and array properties (`length`,
+ * indices) are treated as absent. `Object.hasOwn` is safe on `null`-prototype
+ * objects (`Object.create(null)`).
+ */
 function valueAtPath(root: unknown, path: readonly string[]): unknown {
     let node: unknown = root;
     for (const key of path) {
-        if (node === null || typeof node !== 'object') return undefined;
+        if (node === null || typeof node !== 'object' || Array.isArray(node)) return undefined;
+        if (!Object.hasOwn(node, key)) return undefined;
         node = (node as Record<string, unknown>)[key];
     }
     return node;
